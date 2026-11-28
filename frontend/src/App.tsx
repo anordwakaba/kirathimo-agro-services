@@ -108,9 +108,10 @@ export default function App(){
   if(!user)
     return <Auth onDone={refresh}/>;
 
-  const allNav=[["dashboard","Dashboard"],["sales","Sales"],["purchases","Purchases"],["inventory","Inventory"],["reports","Reports"],["banking","Agency Banking"],["team","Team"]] as string[][];
+  const allNav=[["dashboard","Dashboard"],["sales","Sales"],["purchases","Purchases"],["inventory","Inventory"],["reports","Reports"],["banking","Agency Banking"],["team","Team"],["requests","Requests"]] as string[][];
   const nav=allNav.filter(([key]) =>
     key==="team" ? user.role==="owner" :
+    key==="requests" ? true :
     user.role==="owner" || user.permissions?.includes(key)
   );
   return <div className="app">
@@ -165,17 +166,20 @@ export default function App(){
       {tab==="reports"&&<Report s={summary} tx={tx} date={date}/>}
       {tab==="banking"&&(user.role==="owner"||user.permissions?.includes("banking"))&&<Banking date={date} owner={user.role==="owner"}/>}
       {tab==="team"&&user.role==="owner"&&<Team user={user}/> }
+      {tab==="requests"&&<Requests user={user}/>}
     </main>
   </div>;
 }
 
 function Auth({onDone}:{onDone:()=>void}){
-  const [mode,setMode]=useState<"login"|"register">("login");
+  const [mode,setMode]=useState<"login"|"register"|"request">("login");
   const [f,setF]=useState({name:"",email:"",password:""});
   const [msg,setMsg]=useState("");
   const [forgot,setForgot]=useState(false);
   const [forgotEmail,setForgotEmail]=useState("");
   const [forgotMsg,setForgotMsg]=useState("");
+  const [requestRole,setRequestRole]=useState<"worker"|"owner">("worker");
+  const [requestMsg,setRequestMsg]=useState("");
 
   async function submit(e:FormEvent){
     e.preventDefault();
@@ -195,6 +199,36 @@ function Auth({onDone}:{onDone:()=>void}){
       onDone();
     }catch(e:any){
       setMsg(e.message)
+    }
+  }
+
+  async function requestAccess(e:FormEvent){
+    e.preventDefault();
+    setRequestMsg("");
+
+    try{
+      const r =
+        await api<{message:string}>(
+          "/api/access-requests",
+          {
+            method:"POST",
+            body:JSON.stringify({
+              name:f.name,
+              email:f.email,
+              role:requestRole
+            })
+          }
+        );
+
+      setRequestMsg(r.message);
+
+      setF({
+        name:"",
+        email:"",
+        password:""
+      });
+    }catch(e:any){
+      setRequestMsg(e.message);
     }
   }
 
@@ -310,20 +344,37 @@ function Auth({onDone}:{onDone:()=>void}){
               ? "selected"
               : ""
           }
-          onClick={()=>
-            setMode("register")
-          }
+          onClick={()=>{
+            setMode("register");
+            setMsg("");
+            setRequestMsg("");
+          }}
         >
           First setup
         </button>
 
+        <button
+          className={
+            mode==="request"
+              ? "selected"
+              : ""
+          }
+          onClick={()=>{
+            setMode("request");
+            setMsg("");
+            setRequestMsg("");
+          }}
+        >
+          Request access
+        </button>
+
       </div>
 
-      <form onSubmit={submit}>
+      {mode==="request" ? (
+        <form onSubmit={requestAccess}>
 
-        {mode==="register"&&
           <label>
-            Owner name
+            Full name
             <input
               required
               value={f.name}
@@ -335,48 +386,108 @@ function Auth({onDone}:{onDone:()=>void}){
               }
             />
           </label>
-        }
 
-        <label>
-          Email
-          <input
-            type="email"
-            required
-            value={f.email}
-            onChange={
-              e=>setF({
-                ...f,
-                email:e.target.value
-              })
-            }
-          />
-        </label>
+          <label>
+            Email
+            <input
+              type="email"
+              required
+              value={f.email}
+              onChange={
+                e=>setF({
+                  ...f,
+                  email:e.target.value
+                })
+              }
+            />
+          </label>
 
-        <label>
-          Password
-          <input
-            type="password"
-            minLength={8}
-            required
-            value={f.password}
-            onChange={
-              e=>setF({
-                ...f,
-                password:e.target.value
-              })
-            }
-          />
-        </label>
+          <label>
+            Requested role
+            <select
+              value={requestRole}
+              onChange={
+                e=>setRequestRole(
+                  e.target.value as
+                    "worker"|"owner"
+                )
+              }
+            >
+              <option value="worker">
+                Employee
+              </option>
 
-        <button className="primary">
-          {
-            mode==="login"
-              ? "Sign in"
-              : "Create owner account"
+              <option value="owner">
+                Owner
+              </option>
+            </select>
+          </label>
+
+          <button className="primary">
+            Submit access request
+          </button>
+
+        </form>
+      ) : (
+        <form onSubmit={submit}>
+
+          {mode==="register"&&
+            <label>
+              Owner name
+              <input
+                required
+                value={f.name}
+                onChange={
+                  e=>setF({
+                    ...f,
+                    name:e.target.value
+                  })
+                }
+              />
+            </label>
           }
-        </button>
 
-      </form>
+          <label>
+            Email
+            <input
+              type="email"
+              required
+              value={f.email}
+              onChange={
+                e=>setF({
+                  ...f,
+                  email:e.target.value
+                })
+              }
+            />
+          </label>
+
+          <label>
+            Password
+            <input
+              type="password"
+              minLength={8}
+              required
+              value={f.password}
+              onChange={
+                e=>setF({
+                  ...f,
+                  password:e.target.value
+                })
+              }
+            />
+          </label>
+
+          <button className="primary">
+            {
+              mode==="login"
+                ? "Sign in"
+                : "Create owner account"
+            }
+          </button>
+
+        </form>
+      )}
 
       {mode==="login"&&
         <button
@@ -390,14 +501,37 @@ function Auth({onDone}:{onDone:()=>void}){
         </button>
       }
 
-      <p className="hint">
-        First setup works only when
-        there are no users.
-      </p>
+      {mode==="request"&&
+        <p className="hint">
+          Your request will be reviewed by
+          the business owner. If approved,
+          you will receive an invitation by
+          email.
+        </p>
+      }
 
-      {msg&&
+      {mode!=="request"&&
+        <p className="hint">
+          First setup works only when
+          there are no users.
+        </p>
+      }
+
+      {msg&&mode!=="request"&&
         <div className="error">
           {msg}
+        </div>
+      }
+
+      {requestMsg&&mode==="request"&&
+        <div
+          className={
+            requestMsg.includes("submitted")
+              ? "success"
+              : "error"
+          }
+        >
+          {requestMsg}
         </div>
       }
 
@@ -1054,6 +1188,356 @@ function Inventory({items,owner,onSaved}:{items:Item[];owner:boolean;onSaved:()=
 
 function Report({s,tx,date}:{s:any;tx:Tx[];date:string}){return <section className="card"><div className="report-head"><div><h2>Daily Profit & Loss</h2><p>{date}</p></div><button onClick={()=>window.print()}>Print</button></div><div className="report"><div>Sales<b>{money(s.sales)}</b></div><div>Cost of goods sold<b>{money(s.cogs)}</b></div><div>Expenses<b>{money(s.expenses)}</b></div><div>{s.netProfit>=0?"Net profit":"Net loss"}<b>{money(Math.abs(s.netProfit))}</b></div></div><Table tx={tx}/></section>}
 function Table({tx}:{tx:Tx[]}){return <div className="table-wrap"><table><thead><tr><th>Date</th><th>Type</th><th>Item</th><th>Qty</th><th>Amount</th><th>Payment</th></tr></thead><tbody>{tx.map(t=><tr key={t.id}><td>{t.date}</td><td>{t.type}</td><td>{t.itemName||t.notes||"—"}</td><td>{t.quantity||"—"}</td><td>{money(t.amount)}</td><td>{t.paymentMethod}</td></tr>)}</tbody></table></div>}
+
+function Requests({user}:{user:User}){
+  const [requests,setRequests]=useState<any[]>([]);
+  const [loading,setLoading]=useState(true);
+  const [msg,setMsg]=useState("");
+  const [form,setForm]=useState({
+    name:user.name||"",
+    email:user.email||"",
+    role:"worker"
+  });
+
+  async function load(){
+    try{
+      setLoading(true);
+      const data=await api<{requests:any[]}>("/api/access-requests");
+      setRequests(data.requests||[]);
+      setMsg("");
+    }catch(e:any){
+      setMsg(e.message);
+    }finally{
+      setLoading(false);
+    }
+  }
+
+  useEffect(()=>{
+    load();
+  },[]);
+
+  async function submit(e:FormEvent){
+    e.preventDefault();
+
+    try{
+      setMsg("");
+
+      await api("/api/access-requests",{
+        method:"POST",
+        body:JSON.stringify({
+          name:form.name,
+          email:form.email,
+          role:form.role
+        })
+      });
+
+      setMsg("Access request submitted successfully.");
+      setForm({
+        name:user.name||"",
+        email:user.email||"",
+        role:"worker"
+      });
+      await load();
+    }catch(e:any){
+      setMsg(e.message);
+    }
+  }
+
+  async function review(
+    id:string,
+    action:"approve"|"reject",
+    approvedRole:"owner"|"worker"
+  ){
+    try{
+      setMsg("");
+
+      const result=await api<{message:string}>(
+        `/api/access-requests/${id}`,
+        {
+          method:"PATCH",
+          body:JSON.stringify({
+            action,
+            approvedRole
+          })
+        }
+      );
+
+      setMsg(result.message);
+      await load();
+    }catch(e:any){
+      setMsg(e.message);
+    }
+  }
+
+  const pending=requests.filter(
+    x=>x.status==="pending"
+  );
+
+  return (
+    <section className="panel requests-page">
+      <div className="section-head">
+        <div>
+          <div className="eyebrow">Access management</div>
+          <h2>
+            {user.role==="owner"
+              ? "Access requests"
+              : "Request access"}
+          </h2>
+
+          <p>
+            {user.role==="owner"
+              ? "Review new access requests and decide the final role before approving."
+              : "Request Employee or Owner access to this business."}
+          </p>
+        </div>
+
+        {user.role==="owner"&&(
+          <span className="status-pill">
+            {pending.length} pending
+          </span>
+        )}
+      </div>
+
+      {msg&&(
+        <div className="notice">
+          {msg}
+        </div>
+      )}
+
+      {user.role!=="owner"&&(
+        <form className="card-form" onSubmit={submit}>
+          <div className="form-grid">
+            <label>
+              Full name
+              <input
+                value={form.name}
+                onChange={e=>
+                  setForm({
+                    ...form,
+                    name:e.target.value
+                  })
+                }
+                required
+              />
+            </label>
+
+            <label>
+              Email address
+              <input
+                type="email"
+                value={form.email}
+                onChange={e=>
+                  setForm({
+                    ...form,
+                    email:e.target.value
+                  })
+                }
+                required
+              />
+            </label>
+
+            <label>
+              Requested role
+              <select
+                value={form.role}
+                onChange={e=>
+                  setForm({
+                    ...form,
+                    role:e.target.value
+                  })
+                }
+              >
+                <option value="worker">
+                  Employee
+                </option>
+                <option value="owner">
+                  Owner
+                </option>
+              </select>
+            </label>
+          </div>
+
+          <button className="primary" type="submit">
+            Submit access request
+          </button>
+        </form>
+      )}
+
+      {user.role==="owner"&&(
+        <div className="request-list">
+          {loading&&(
+            <div className="empty-state">
+              Loading access requests…
+            </div>
+          )}
+
+          {!loading&&!requests.length&&(
+            <div className="empty-state">
+              No access requests yet.
+            </div>
+          )}
+
+          {!loading&&requests.map(request=>(
+            <RequestCard
+              key={request.id}
+              request={request}
+              onReview={review}
+            />
+          ))}
+        </div>
+      )}
+
+      {user.role!=="owner"&&(
+        <div className="request-list">
+          {requests.map(request=>(
+            <div
+              key={request.id}
+              className="request-card"
+            >
+              <div>
+                <strong>
+                  {request.name}
+                </strong>
+
+                <span>
+                  {request.email}
+                </span>
+              </div>
+
+              <div className="request-meta">
+                <span>
+                  Requested:
+                  {" "}
+                  {request.requested_role==="owner"
+                    ? "Owner"
+                    : "Employee"}
+                </span>
+
+                <span className={`status-pill ${request.status}`}>
+                  {request.status}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RequestCard({
+  request,
+  onReview
+}:{
+  request:any;
+  onReview:(
+    id:string,
+    action:"approve"|"reject",
+    approvedRole:"owner"|"worker"
+  )=>void;
+}){
+  const [role,setRole]=useState<"owner"|"worker">(
+    request.requested_role==="owner"
+      ? "owner"
+      : "worker"
+  );
+
+  return (
+    <div className="request-card">
+      <div className="request-main">
+        <div className="request-avatar">
+          {String(request.name||"?")
+            .charAt(0)
+            .toUpperCase()}
+        </div>
+
+        <div>
+          <strong>
+            {request.name}
+          </strong>
+
+          <span>
+            {request.email}
+          </span>
+
+          <small>
+            Requested:
+            {" "}
+            {request.requested_role==="owner"
+              ? "Owner"
+              : "Employee"}
+          </small>
+        </div>
+      </div>
+
+      <div className="request-actions">
+        {request.status==="pending" ? (
+          <>
+            <label>
+              Final role
+              <select
+                value={role}
+                onChange={e=>
+                  setRole(
+                    e.target.value as
+                      "owner"|"worker"
+                  )
+                }
+              >
+                <option value="worker">
+                  Employee
+                </option>
+
+                <option value="owner">
+                  Owner
+                </option>
+              </select>
+            </label>
+
+            <button
+              className="primary"
+              onClick={()=>
+                onReview(
+                  request.id,
+                  "approve",
+                  role
+                )
+              }
+            >
+              Approve
+            </button>
+
+            <button
+              className="danger"
+              onClick={()=>
+                onReview(
+                  request.id,
+                  "reject",
+                  role
+                )
+              }
+            >
+              Reject
+            </button>
+          </>
+        ) : (
+          <span
+            className={`status-pill ${request.status}`}
+          >
+            {request.status}
+            {request.approved_role
+              ? ` • ${
+                  request.approved_role==="owner"
+                    ? "Owner"
+                    : "Employee"
+                }`
+              : ""}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function Team({
   user

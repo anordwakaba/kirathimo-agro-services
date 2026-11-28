@@ -282,6 +282,47 @@ async function schema() {
 
 
     /*
+     * Access requests.
+     * A requester can ask for Employee or Owner access.
+     * The business owner decides the final role.
+     */
+    await sql`
+      CREATE TABLE IF NOT EXISTS access_requests(
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        business_id UUID NOT NULL
+          REFERENCES businesses(id)
+          ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        requested_role TEXT NOT NULL CHECK(
+          requested_role IN ('owner','worker')
+        ),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(
+          status IN ('pending','approved','rejected')
+        ),
+        approved_role TEXT CHECK(
+          approved_role IN ('owner','worker')
+        ),
+        reviewed_by UUID REFERENCES users(id)
+          ON DELETE SET NULL,
+        reviewed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS
+      access_requests_business_status_idx
+      ON access_requests(business_id, status)
+    `;
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS
+      access_requests_email_idx
+      ON access_requests(email)
+    `;
+
+    /*
      * Audit history.
      */
     await sql`
@@ -1928,6 +1969,135 @@ app.get(
 );
 
 /*
+ * Public access request.
+ * A person can request Employee or Owner access.
+ * The owner reviews the request and creates the actual invitation.
+ */
+app.post(
+  "/api/access-requests",
+  async (req, res) => {
+    try {
+      await schema();
+
+      const name = String(
+        req.body.name || ""
+      ).trim();
+
+      const email = String(
+        req.body.email || ""
+      ).trim().toLowerCase();
+
+      const requestedRole =
+        String(
+          req.body.role || "worker"
+        ).trim().toLowerCase();
+
+      if (
+        name.length < 2 ||
+        !email.includes("@")
+      ) {
+        return res.status(400).json({
+          error:
+            "Valid name and email are required.",
+        });
+      }
+
+      const role: "owner" | "worker" =
+        requestedRole === "owner"
+          ? "owner"
+          : "worker";
+
+      const existingUser = await sql`
+        SELECT id
+        FROM users
+        WHERE email = ${email}
+        LIMIT 1
+      `;
+
+      if (existingUser.length) {
+        return res.status(409).json({
+          error:
+            "That email is already registered. Please use the login page.",
+        });
+      }
+
+      const businessRows = await sql`
+        SELECT id
+        FROM businesses
+        WHERE owner_user_id IS NOT NULL
+        ORDER BY created_at ASC
+        LIMIT 1
+      `;
+
+      if (!businessRows.length) {
+        return res.status(404).json({
+          error:
+            "No active business is available for access requests.",
+        });
+      }
+
+      const businessId =
+        businessRows[0].id as string;
+
+      const pending = await sql`
+        SELECT id
+        FROM access_requests
+        WHERE business_id = ${businessId}
+          AND email = ${email}
+          AND status = 'pending'
+        LIMIT 1
+      `;
+
+      if (pending.length) {
+        return res.status(409).json({
+          error:
+            "An access request for this email is already pending.",
+        });
+      }
+
+      const rows = await sql`
+        INSERT INTO access_requests
+        (
+          business_id,
+          name,
+          email,
+          requested_role,
+          status
+        )
+        VALUES
+        (
+          ${businessId},
+          ${name},
+          ${email},
+          ${role},
+          'pending'
+        )
+        RETURNING
+          id,
+          name,
+          email,
+          requested_role,
+          status,
+          created_at
+      `;
+
+      res.status(201).json({
+        request: rows[0],
+        message:
+          "Access request submitted. The business owner will review it.",
+      });
+    } catch (error: any) {
+      console.error(error);
+
+      res.status(500).json({
+        error:
+          "Could not submit access request.",
+      });
+    }
+  }
+);
+
+/*
  * Owner creates employee invitation.
  * Owners can no longer invite another owner.
  */
@@ -2290,6 +2460,329 @@ app.patch(
     }
   }
 );
+
+/*
+ * Owner views pending access requests.
+ */
+app.get(
+  "/api/access-requests",
+  auth,
+  owner,
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const requests =
+        await sql`
+          SELECT
+            ar.id,
+            ar.name,
+            ar.email,
+            ar.requested_role AS "requestedRole",
+            ar.status,
+            ar.approved_role AS "approvedRole",
+            ar.reviewed_at AS "reviewedAt",
+            ar.created_at AS "createdAt",
+            u.name AS "reviewedByName"
+          FROM access_requests ar
+          LEFT JOIN users u
+            ON u.id = ar.reviewed_by
+          WHERE ar.business_id =
+            ${req.user!.businessId}
+          ORDER BY
+            CASE
+              WHEN ar.status = 'pending'
+              THEN 0
+              ELSE 1
+            END,
+            ar.created_at DESC
+        `;
+
+      res.json({
+        requests,
+      });
+    } catch (error) {
+      console.error(error);
+
+      res.status(500).json({
+        error:
+          "Could not load access requests.",
+      });
+    }
+  }
+);
+
+
+/*
+ * Owner approves or rejects an access request.
+ *
+ * The owner can override the requested role:
+ * worker -> owner
+ * owner  -> worker
+ *
+ * Approval creates the normal invitation, so the requester
+ * still uses the existing invitation/password setup flow.
+ */
+app.patch(
+  "/api/access-requests/:id",
+  auth,
+  owner,
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const action =
+        String(
+          req.body.action || ""
+        )
+          .trim()
+          .toLowerCase();
+
+      if (
+        action !== "approve" &&
+        action !== "reject"
+      ) {
+        return res.status(400).json({
+          error:
+            "Action must be approve or reject.",
+        });
+      }
+
+      const requested =
+        await sql`
+          SELECT
+            id,
+            business_id,
+            name,
+            email,
+            requested_role,
+            status
+          FROM access_requests
+          WHERE id = ${req.params.id}
+            AND business_id =
+              ${req.user!.businessId}
+          LIMIT 1
+        `;
+
+      if (!requested.length) {
+        return res.status(404).json({
+          error:
+            "Access request not found.",
+        });
+      }
+
+      const request =
+        requested[0];
+
+      if (request.status !== "pending") {
+        return res.status(400).json({
+          error:
+            "This access request has already been reviewed.",
+        });
+      }
+
+      /*
+       * Rejection does not create an account or invitation.
+       */
+      if (action === "reject") {
+        await sql`
+          UPDATE access_requests
+          SET
+            status = 'rejected',
+            reviewed_by = ${req.user!.id},
+            reviewed_at = NOW()
+          WHERE id = ${request.id}
+        `;
+
+        await audit(
+          req.user!.businessId,
+          req.user!.id,
+          "access_request_rejected",
+          "access_request",
+          String(request.id),
+          {
+            name: request.name,
+            email: request.email,
+            requestedRole:
+              request.requested_role,
+          }
+        );
+
+        return res.json({
+          ok: true,
+          status: "rejected",
+        });
+      }
+
+      /*
+       * Owner chooses the final role.
+       * If omitted, use the role originally requested.
+       */
+      const approvedRole =
+        String(
+          req.body.approvedRole ||
+            request.requested_role
+        )
+          .trim()
+          .toLowerCase();
+
+      if (
+        approvedRole !== "owner" &&
+        approvedRole !== "worker"
+      ) {
+        return res.status(400).json({
+          error:
+            "Approved role must be Employee or Owner.",
+        });
+      }
+
+      /*
+       * Do not approve an email that has become
+       * registered while the request was pending.
+       */
+      const existing =
+        await sql`
+          SELECT id
+          FROM users
+          WHERE email = ${request.email}
+          LIMIT 1
+        `;
+
+      if (existing.length) {
+        return res.status(409).json({
+          error:
+            "That email is already registered.",
+        });
+      }
+
+      const permissions =
+        approvedRole === "owner"
+          ? [...ALL_PERMISSIONS]
+          : [
+              "dashboard",
+              "sales",
+              "inventory",
+            ];
+
+      /*
+       * Create a normal invitation.
+       * The requester will use the same email
+       * address to create their password.
+       */
+      const rawToken =
+        invitationToken();
+
+      const hash =
+        invitationHash(rawToken);
+
+      const expires =
+        new Date(
+          Date.now() +
+            48 * 60 * 60 * 1000
+        );
+
+      const invitation =
+        await sql`
+          INSERT INTO invitations
+          (
+            email,
+            name,
+            role,
+            business_id,
+            permissions,
+            token_hash,
+            expires_at,
+            used_at
+          )
+          VALUES
+          (
+            ${request.email},
+            ${request.name},
+            ${approvedRole},
+            ${request.business_id},
+            ${JSON.stringify(
+              permissions
+            )}::jsonb,
+            ${hash},
+            ${expires},
+            NULL
+          )
+          ON CONFLICT(email)
+          DO UPDATE SET
+            name = EXCLUDED.name,
+            role = EXCLUDED.role,
+            business_id =
+              EXCLUDED.business_id,
+            permissions =
+              EXCLUDED.permissions,
+            token_hash =
+              EXCLUDED.token_hash,
+            expires_at =
+              EXCLUDED.expires_at,
+            used_at = NULL
+          RETURNING id
+        `;
+
+      const invitationUrl =
+        `${appUrl()}/?inviteToken=${encodeURIComponent(
+          rawToken
+        )}`;
+
+      await sendInvitationEmail({
+        email: request.email,
+        name: request.name,
+        role: approvedRole,
+        invitationUrl,
+        expiresAt: expires,
+      });
+
+      await sql`
+        UPDATE access_requests
+        SET
+          status = 'approved',
+          approved_role = ${approvedRole},
+          reviewed_by = ${req.user!.id},
+          reviewed_at = NOW()
+        WHERE id = ${request.id}
+      `;
+
+      await audit(
+        req.user!.businessId,
+        req.user!.id,
+        "access_request_approved",
+        "access_request",
+        String(request.id),
+        {
+          name: request.name,
+          email: request.email,
+          requestedRole:
+            request.requested_role,
+          approvedRole,
+          invitationId:
+            invitation[0]?.id,
+        }
+      );
+
+      res.json({
+        ok: true,
+        status: "approved",
+        approvedRole,
+        message:
+          `${approvedRole === "owner"
+            ? "Owner"
+            : "Employee"} access approved and invitation sent.`,
+      });
+    } catch (error) {
+      console.error(error);
+
+      res.status(500).json({
+        error:
+          "Could not process access request.",
+      });
+    }
+  }
+);
+
 
 app.get(
   "/api/members",

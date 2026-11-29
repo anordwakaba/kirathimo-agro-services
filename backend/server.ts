@@ -2728,14 +2728,12 @@ app.patch(
           rawToken
         )}`;
 
-      await sendInvitationEmail({
-        email: request.email,
-        name: request.name,
-        role: approvedRole,
-        invitationUrl,
-        expiresAt: expires,
-      });
-
+      /*
+       * Mark the request approved first.
+       *
+       * The invitation is already stored in the database, so an
+       * email-provider failure must not undo the owner's decision.
+       */
       await sql`
         UPDATE access_requests
         SET
@@ -2763,14 +2761,53 @@ app.patch(
         }
       );
 
+      /*
+       * Email delivery is attempted after approval.
+       * If Resend rejects the message, the invitation remains
+       * valid and the owner still gets a successful approval.
+       */
+      let emailSent = true;
+      let emailError = "";
+
+      try {
+        await sendInvitationEmail({
+          email: request.email,
+          name: request.name,
+          role: approvedRole,
+          invitationUrl,
+          expiresAt: expires,
+        });
+      } catch (mailError: any) {
+        emailSent = false;
+        emailError =
+          mailError?.message ||
+          "Invitation email could not be sent.";
+
+        console.error(
+          "Access-request invitation email failed:",
+          mailError
+        );
+      }
+
       res.json({
         ok: true,
         status: "approved",
         approvedRole,
+        emailSent,
         message:
           `${approvedRole === "owner"
             ? "Owner"
-            : "Employee"} access approved and invitation sent.`,
+            : "Employee"} access approved${
+              emailSent
+                ? " and invitation sent."
+                : ". The invitation was created, but the email could not be sent."
+            }`,
+        ...(emailSent
+          ? {}
+          : {
+              emailError,
+              invitationUrl,
+            }),
       });
     } catch (error) {
       console.error(error);

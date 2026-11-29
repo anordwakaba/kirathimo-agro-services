@@ -171,6 +171,61 @@ export default function App(){
   </div>;
 }
 
+function PasswordField({
+  label,
+  value,
+  onChange,
+  placeholder,
+  autoComplete
+}:{
+  label:string;
+  value:string;
+  onChange:(value:string)=>void;
+  placeholder?:string;
+  autoComplete?:string;
+}){
+  const [show,setShow]=useState(false);
+
+  return (
+    <label className="password-field">
+      <span>{label}</span>
+
+      <div className="password-input-wrap">
+        <input
+          type={show ? "text" : "password"}
+          value={value}
+          placeholder={placeholder}
+          autoComplete={autoComplete}
+          onChange={e=>onChange(e.target.value)}
+        />
+
+        <button
+          type="button"
+          className="password-toggle"
+          onClick={()=>setShow(v=>!v)}
+          aria-label={show ? `Hide ${label}` : `Show ${label}`}
+          title={show ? `Hide ${label}` : `Show ${label}`}
+        >
+          {show ? (
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 4.3A10.8 10.8 0 0 1 12 4c5.1 0 8.8 3.9 10 8-.4 1.4-1.1 2.6-2 3.7M6.2 6.2C4.7 7.5 3.6 9.1 3 12c1.2 4.1 4.9 8 9 8 1.6 0 3-.4 4.3-1.1"
+              />
+            </svg>
+          ) : (
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M2.5 12s3.5-7 9.5-7 9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z"
+              />
+              <circle cx="12" cy="12" r="2.8" />
+            </svg>
+          )}
+        </button>
+      </div>
+    </label>
+  );
+}
+
 function Auth({onDone}:{onDone:()=>void}){
   const [mode,setMode]=useState<"login"|"register"|"request">("login");
   const [f,setF]=useState({name:"",email:"",password:""});
@@ -462,21 +517,15 @@ function Auth({onDone}:{onDone:()=>void}){
             />
           </label>
 
-          <label>
-            Password
-            <input
-              type="password"
-              minLength={8}
-              required
-              value={f.password}
-              onChange={
-                e=>setF({
-                  ...f,
-                  password:e.target.value
-                })
-              }
-            />
-          </label>
+          <PasswordField
+            label="Password"
+            value={f.password}
+            autoComplete="current-password"
+            onChange={value=>setF({
+              ...f,
+              password:value
+            })}
+          />
 
           <button className="primary">
             {
@@ -633,37 +682,25 @@ function InviteSetup({
           />
         </label>
 
-        <label>
-          Password
-          <input
-            type="password"
-            minLength={8}
-            required
-            value={f.password}
-            onChange={
-              e=>setF({
-                ...f,
-                password:e.target.value
-              })
-            }
-          />
-        </label>
+        <PasswordField
+          label="Password"
+          value={f.password}
+          autoComplete="new-password"
+          onChange={value=>setF({
+            ...f,
+            password:value
+          })}
+        />
 
-        <label>
-          Confirm password
-          <input
-            type="password"
-            minLength={8}
-            required
-            value={f.confirm}
-            onChange={
-              e=>setF({
-                ...f,
-                confirm:e.target.value
-              })
-            }
-          />
-        </label>
+        <PasswordField
+          label="Confirm password"
+          value={f.confirm}
+          autoComplete="new-password"
+          onChange={value=>setF({
+            ...f,
+            confirm:value
+          })}
+        />
 
         <button className="primary">
           Create password & activate account
@@ -744,31 +781,19 @@ function ResetPassword({
 
       <form onSubmit={submit}>
 
-        <label>
-          New password
-          <input
-            type="password"
-            minLength={8}
-            required
-            value={password}
-            onChange={
-              e=>setPassword(e.target.value)
-            }
-          />
-        </label>
+        <PasswordField
+          label="New password"
+          value={password}
+          autoComplete="new-password"
+          onChange={setPassword}
+        />
 
-        <label>
-          Confirm password
-          <input
-            type="password"
-            minLength={8}
-            required
-            value={confirm}
-            onChange={
-              e=>setConfirm(e.target.value)
-            }
-          />
-        </label>
+        <PasswordField
+          label="Confirm password"
+          value={confirm}
+          autoComplete="new-password"
+          onChange={setConfirm}
+        />
 
         <button className="primary">
           Save new password

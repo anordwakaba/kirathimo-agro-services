@@ -255,6 +255,73 @@ async function schema() {
       ADD COLUMN IF NOT EXISTS used_at TIMESTAMPTZ
     `;
 
+    await sql`
+      CREATE TABLE IF NOT EXISTS password_reset_tokens(
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL
+          REFERENCES users(id)
+          ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS
+      password_reset_tokens_user_idx
+      ON password_reset_tokens(user_id)
+    `;
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS
+      password_reset_tokens_expiry_idx
+      ON password_reset_tokens(expires_at)
+    `;
+
+
+    /*
+     * Access requests.
+     * A requester can ask for Employee or Owner access.
+     * The business owner decides the final role.
+     */
+    await sql`
+      CREATE TABLE IF NOT EXISTS access_requests(
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        business_id UUID NOT NULL
+          REFERENCES businesses(id)
+          ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        requested_role TEXT NOT NULL CHECK(
+          requested_role IN ('owner','worker')
+        ),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(
+          status IN ('pending','approved','rejected')
+        ),
+        approved_role TEXT CHECK(
+          approved_role IN ('owner','worker')
+        ),
+        reviewed_by UUID REFERENCES users(id)
+          ON DELETE SET NULL,
+        reviewed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS
+      access_requests_business_status_idx
+      ON access_requests(business_id, status)
+    `;
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS
+      access_requests_email_idx
+      ON access_requests(email)
+    `;
+
     /*
      * Audit history.
      */
@@ -484,6 +551,279 @@ function invitationHash(token: string) {
     .digest("hex");
 }
 
+function appUrl() {
+  return (
+    process.env.APP_URL ||
+    (process.env.VERCEL_URL
+      ? `https://${process.env.VERCEL_URL}`
+      : "http://localhost:5173")
+  ).replace(/\/$/, "");
+}
+
+async function sendEmail(
+  to: string,
+  subject: string,
+  html: string
+) {
+  const apiKey = process.env.RESEND_API_KEY;
+  const from = process.env.EMAIL_FROM;
+
+  if (!apiKey || !from) {
+    throw new Error(
+      "Email service is not configured. Set RESEND_API_KEY and EMAIL_FROM."
+    );
+  }
+
+  const response = await fetch(
+    "https://api.resend.com/emails",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from,
+        to: [to],
+        subject,
+        html,
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const body = await response.text();
+
+    throw new Error(
+      `Email provider rejected the message: ${body.slice(0, 500)}`
+    );
+  }
+}
+
+function emailButton(
+  url: string,
+  label: string
+) {
+  return `
+    <a href="${url}"
+      style="
+        display:inline-block;
+        padding:13px 22px;
+        background:#0a4b2c;
+        color:#fff;
+        text-decoration:none;
+        border-radius:10px;
+        font-weight:700
+      ">
+      ${label}
+    </a>
+  `;
+}
+
+async function sendInvitationEmail(params: {
+  email: string;
+  name: string;
+  role: string;
+  invitationUrl: string;
+  expiresAt: Date;
+}) {
+  const {
+    email,
+    name,
+    role,
+    invitationUrl,
+    expiresAt,
+  } = params;
+
+  await sendEmail(
+    email,
+    "You're invited to Kirathimo Agro Services",
+    `
+      <div style="
+        font-family:Arial,sans-serif;
+        max-width:620px;
+        margin:0 auto;
+        color:#17231c
+      ">
+
+        <div style="
+          background:#06351f;
+          padding:24px;
+          border-radius:14px 14px 0 0;
+          color:#fff
+        ">
+          <div style="
+            font-size:22px;
+            font-weight:800
+          ">
+            KIRATHIMO
+          </div>
+
+          <div style="
+            font-size:12px;
+            letter-spacing:2px;
+            color:#c7ef72
+          ">
+            AGRO SERVICES
+          </div>
+        </div>
+
+        <div style="
+          padding:30px;
+          border:1px solid #e5e9e6;
+          border-top:0;
+          border-radius:0 0 14px 14px
+        ">
+
+          <h2>You're invited, ${name}</h2>
+
+          <p>
+            You have been invited to join
+            <strong>Kirathimo Agro Services</strong>
+            as a <strong>${role}</strong>.
+          </p>
+
+          <p>
+            Click below to accept the invitation and create
+            your password.
+          </p>
+
+          <p>
+            Your account will use this invited email address:
+            <strong>${email}</strong>.
+          </p>
+
+          <p style="margin:26px 0">
+            ${emailButton(
+              invitationUrl,
+              "Accept invitation & create password"
+            )}
+          </p>
+
+          <p style="
+            font-size:13px;
+            color:#64736a
+          ">
+            This invitation expires on
+            ${expiresAt.toLocaleString("en-KE")}.
+          </p>
+
+          <p style="
+            font-size:13px;
+            color:#64736a
+          ">
+            If the button does not work, copy this address
+            into your browser:<br/>
+            ${invitationUrl}
+          </p>
+
+          <p style="
+            font-size:13px;
+            color:#64736a
+          ">
+            If you were not expecting this invitation,
+            you can ignore this email.
+          </p>
+
+        </div>
+      </div>
+    `
+  );
+}
+
+async function sendPasswordResetEmail(
+  email: string,
+  name: string,
+  resetUrl: string
+) {
+  await sendEmail(
+    email,
+    "Reset your Kirathimo Agro Services password",
+    `
+      <div style="
+        font-family:Arial,sans-serif;
+        max-width:620px;
+        margin:0 auto;
+        color:#17231c
+      ">
+
+        <div style="
+          background:#06351f;
+          padding:24px;
+          border-radius:14px 14px 0 0;
+          color:#fff
+        ">
+          <div style="
+            font-size:22px;
+            font-weight:800
+          ">
+            KIRATHIMO
+          </div>
+
+          <div style="
+            font-size:12px;
+            letter-spacing:2px;
+            color:#c7ef72
+          ">
+            AGRO SERVICES
+          </div>
+        </div>
+
+        <div style="
+          padding:30px;
+          border:1px solid #e5e9e6;
+          border-top:0;
+          border-radius:0 0 14px 14px
+        ">
+
+          <h2>Password reset request</h2>
+
+          <p>
+            Hello ${name},
+          </p>
+
+          <p>
+            We received a request to change the password
+            for your Kirathimo account.
+          </p>
+
+          <p style="margin:26px 0">
+            ${emailButton(
+              resetUrl,
+              "Create a new password"
+            )}
+          </p>
+
+          <p style="
+            font-size:13px;
+            color:#64736a
+          ">
+            This link expires in 60 minutes and can only
+            be used once.
+          </p>
+
+          <p style="
+            font-size:13px;
+            color:#64736a
+          ">
+            If you did not request this, you can safely
+            ignore this email.
+          </p>
+
+        </div>
+      </div>
+    `
+  );
+}
+
+function resetTokenHash(rawToken: string) {
+  return crypto
+    .createHash("sha256")
+    .update(rawToken)
+    .digest("hex");
+}
+
+
 function invitationToken() {
   return crypto.randomBytes(32).toString("hex");
 }
@@ -603,11 +943,22 @@ app.post("/api/auth/register", async (req, res) => {
       }
 
       businessId = inv[0].business_id;
-      role = "worker";
-      permissions = permissionsForRole(
-        "worker",
-        inv[0].permissions
-      );
+
+      const invitedRole =
+        inv[0].role === "owner"
+          ? "owner"
+          : "worker";
+
+      role = invitedRole;
+
+      permissions =
+        invitedRole === "owner"
+          ? [...ALL_PERMISSIONS]
+          : permissionsForRole(
+              "worker",
+              inv[0].permissions
+            );
+
       invitationId = inv[0].id;
     }
 
@@ -800,6 +1151,230 @@ app.post("/api/auth/login", async (req, res) => {
     });
   }
 });
+
+
+app.post(
+  "/api/auth/forgot-password",
+  async (req, res) => {
+    try {
+      await schema();
+
+      const email = String(
+        req.body.email || ""
+      ).trim().toLowerCase();
+
+      if (!email || !email.includes("@")) {
+        return res.status(400).json({
+          error: "Enter a valid email address.",
+        });
+      }
+
+      const users = await sql`
+        SELECT id, name, email, is_active
+        FROM users
+        WHERE email = ${email}
+        LIMIT 1
+      `;
+
+      if (
+        users.length &&
+        users[0].is_active
+      ) {
+        const rawToken =
+          crypto.randomBytes(32).toString("hex");
+
+        const hash =
+          resetTokenHash(rawToken);
+
+        const expires =
+          new Date(
+            Date.now() +
+            60 * 60 * 1000
+          );
+
+        await sql`
+          UPDATE password_reset_tokens
+          SET used_at = NOW()
+          WHERE user_id = ${users[0].id}
+            AND used_at IS NULL
+        `;
+
+        await sql`
+          INSERT INTO password_reset_tokens
+          (
+            user_id,
+            token_hash,
+            expires_at
+          )
+          VALUES
+          (
+            ${users[0].id},
+            ${hash},
+            ${expires}
+          )
+        `;
+
+        const resetUrl =
+          `${appUrl()}/?resetToken=${encodeURIComponent(rawToken)}`;
+
+        await sendPasswordResetEmail(
+          users[0].email,
+          users[0].name,
+          resetUrl
+        );
+      }
+
+      res.json({
+        ok: true,
+        message:
+          "If that email is registered, a password reset link has been sent.",
+      });
+
+    } catch (error) {
+      console.error(
+        "Forgot password:",
+        error
+      );
+
+      res.status(500).json({
+        error:
+          "Could not send the password reset email.",
+      });
+    }
+  }
+);
+
+app.post(
+  "/api/auth/reset-password",
+  async (req, res) => {
+    try {
+      await schema();
+
+      const rawToken =
+        String(req.body.token || "").trim();
+
+      const password =
+        String(req.body.password || "");
+
+      if (
+        !rawToken ||
+        password.length < 8
+      ) {
+        return res.status(400).json({
+          error:
+            "A valid reset token and password of at least 8 characters are required.",
+        });
+      }
+
+      const hash =
+        resetTokenHash(rawToken);
+
+      const rows = await sql`
+        SELECT
+          pr.id,
+          pr.user_id,
+          pr.expires_at,
+          u.name,
+          u.email,
+          u.role,
+          u.business_id,
+          u.is_active,
+          u.permissions
+        FROM password_reset_tokens pr
+        JOIN users u
+          ON u.id = pr.user_id
+        WHERE pr.token_hash = ${hash}
+          AND pr.used_at IS NULL
+        LIMIT 1
+      `;
+
+      if (
+        !rows.length ||
+        new Date(
+          rows[0].expires_at
+        ).getTime() < Date.now()
+      ) {
+        return res.status(400).json({
+          error:
+            "This password reset link is invalid or has expired.",
+        });
+      }
+
+      const passwordHash =
+        await bcrypt.hash(
+          password,
+          12
+        );
+
+      await sql`
+        UPDATE users
+        SET password_hash =
+          ${passwordHash}
+        WHERE id =
+          ${rows[0].user_id}
+      `;
+
+      await sql`
+        UPDATE password_reset_tokens
+        SET used_at = NOW()
+        WHERE id =
+          ${rows[0].id}
+      `;
+
+      const user: User = {
+        id: rows[0].user_id,
+        name: rows[0].name,
+        email: rows[0].email,
+        role: rows[0].role,
+        businessId:
+          rows[0].business_id,
+        isActive:
+          rows[0].is_active,
+        permissions:
+          permissionsForRole(
+            rows[0].role,
+            rows[0].permissions
+          ),
+      };
+
+      await audit(
+        user.businessId,
+        user.id,
+        "password_reset",
+        "user",
+        user.id
+      );
+
+      res.setHeader(
+        "Set-Cookie",
+        cookie(makeJwt(user))
+      );
+
+      res.json({
+        ok: true,
+        user: {
+          id: user.id,
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          permissions:
+            user.permissions,
+        },
+      });
+
+    } catch (error) {
+      console.error(
+        "Reset password:",
+        error
+      );
+
+      res.status(500).json({
+        error:
+          "Could not reset password.",
+      });
+    }
+  }
+);
 
 app.post("/api/auth/logout", (_req, res) => {
   res.setHeader("Set-Cookie", clear);
@@ -1394,6 +1969,135 @@ app.get(
 );
 
 /*
+ * Public access request.
+ * A person can request Employee or Owner access.
+ * The owner reviews the request and creates the actual invitation.
+ */
+app.post(
+  "/api/access-requests",
+  async (req, res) => {
+    try {
+      await schema();
+
+      const name = String(
+        req.body.name || ""
+      ).trim();
+
+      const email = String(
+        req.body.email || ""
+      ).trim().toLowerCase();
+
+      const requestedRole =
+        String(
+          req.body.role || "worker"
+        ).trim().toLowerCase();
+
+      if (
+        name.length < 2 ||
+        !email.includes("@")
+      ) {
+        return res.status(400).json({
+          error:
+            "Valid name and email are required.",
+        });
+      }
+
+      const role: "owner" | "worker" =
+        requestedRole === "owner"
+          ? "owner"
+          : "worker";
+
+      const existingUser = await sql`
+        SELECT id
+        FROM users
+        WHERE email = ${email}
+        LIMIT 1
+      `;
+
+      if (existingUser.length) {
+        return res.status(409).json({
+          error:
+            "That email is already registered. Please use the login page.",
+        });
+      }
+
+      const businessRows = await sql`
+        SELECT id
+        FROM businesses
+        WHERE owner_user_id IS NOT NULL
+        ORDER BY created_at ASC
+        LIMIT 1
+      `;
+
+      if (!businessRows.length) {
+        return res.status(404).json({
+          error:
+            "No active business is available for access requests.",
+        });
+      }
+
+      const businessId =
+        businessRows[0].id as string;
+
+      const pending = await sql`
+        SELECT id
+        FROM access_requests
+        WHERE business_id = ${businessId}
+          AND email = ${email}
+          AND status = 'pending'
+        LIMIT 1
+      `;
+
+      if (pending.length) {
+        return res.status(409).json({
+          error:
+            "An access request for this email is already pending.",
+        });
+      }
+
+      const rows = await sql`
+        INSERT INTO access_requests
+        (
+          business_id,
+          name,
+          email,
+          requested_role,
+          status
+        )
+        VALUES
+        (
+          ${businessId},
+          ${name},
+          ${email},
+          ${role},
+          'pending'
+        )
+        RETURNING
+          id,
+          name,
+          email,
+          requested_role,
+          status,
+          created_at
+      `;
+
+      res.status(201).json({
+        request: rows[0],
+        message:
+          "Access request submitted. The business owner will review it.",
+      });
+    } catch (error: any) {
+      console.error(error);
+
+      res.status(500).json({
+        error:
+          "Could not submit access request.",
+      });
+    }
+  }
+);
+
+/*
  * Owner creates employee invitation.
  * Owners can no longer invite another owner.
  */
@@ -1437,18 +2141,29 @@ app.post(
         });
       }
 
-      const permissions = Array.isArray(
-        req.body.permissions
-      )
-        ? req.body.permissions.filter(
-            (p: unknown): p is Permission =>
-              ALL_PERMISSIONS.includes(
-                p as Permission
-              ) &&
-              p !== "team" &&
-              p !== "settings"
-          )
-        : ["dashboard", "sales", "inventory"];
+      const requestedRole =
+        String(req.body.role || "worker")
+          .trim()
+          .toLowerCase();
+
+      const role: "owner" | "worker" =
+        requestedRole === "owner"
+          ? "owner"
+          : "worker";
+
+      const permissions =
+        role === "owner"
+          ? [...ALL_PERMISSIONS]
+          : Array.isArray(req.body.permissions)
+            ? req.body.permissions.filter(
+                (p: unknown): p is Permission =>
+                  ALL_PERMISSIONS.includes(
+                    p as Permission
+                  ) &&
+                  p !== "team" &&
+                  p !== "settings"
+              )
+            : ["dashboard", "sales", "inventory"];
 
       const rawToken =
         invitationToken();
@@ -1479,7 +2194,7 @@ app.post(
           (
             ${email},
             ${name},
-            'worker',
+            ${role},
             ${req.user!.businessId},
             ${JSON.stringify(permissions)}::jsonb,
             ${hash},
@@ -1489,7 +2204,7 @@ app.post(
           ON CONFLICT(email)
           DO UPDATE SET
             name = EXCLUDED.name,
-            role = 'worker',
+            role = EXCLUDED.role,
             business_id = EXCLUDED.business_id,
             permissions = EXCLUDED.permissions,
             token_hash = EXCLUDED.token_hash,
@@ -1510,17 +2225,21 @@ app.post(
         }
       );
 
-      /*
-       * Email delivery will be connected in the next phase.
-       * Returning the URL lets the owner test the invitation
-       * workflow before configuring an email provider.
-       */
       const invitationUrl =
-        `/invite?token=${rawToken}`;
+        `${appUrl()}/?inviteToken=${encodeURIComponent(rawToken)}`;
+
+      await sendInvitationEmail({
+        email,
+        name,
+        role: "worker",
+        invitationUrl,
+        expiresAt: expires,
+      });
 
       res.status(201).json({
         ok: true,
-        invitationUrl,
+        message:
+          "Invitation created and email sent.",
         expiresAt:
           expires.toISOString(),
       });
@@ -1570,7 +2289,7 @@ app.patch(
       if (!r.length) {
         return res.status(404).json({
           error:
-            "Employee not found.",
+            "Team member not found.",
         });
       }
 
@@ -1602,6 +2321,71 @@ app.patch(
 /*
  * Owner updates employee permissions.
  */
+/*
+ * Owner removes a team member.
+ *
+ * We deactivate instead of deleting the database record so
+ * sales, banking, audit and other historical records remain
+ * intact.
+ */
+app.delete(
+  "/api/members/:id",
+  auth,
+  owner,
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      if (req.params.id === req.user!.id) {
+        return res.status(400).json({
+          error:
+            "You cannot remove your own owner account.",
+        });
+      }
+
+      const r = await sql`
+        UPDATE users
+        SET is_active = FALSE
+        WHERE id = ${req.params.id}
+          AND business_id = ${req.user!.businessId}
+        RETURNING id, name, email, role, is_active
+      `;
+
+      if (!r.length) {
+        return res.status(404).json({
+          error:
+            "Team member not found.",
+        });
+      }
+
+      await audit(
+        req.user!.businessId,
+        req.user!.id,
+        "team_member_removed",
+        "user",
+        String(req.params.id),
+        {
+          name: r[0].name,
+          email: r[0].email,
+          role: r[0].role,
+        }
+      );
+
+      res.json({
+        ok: true,
+        user: r[0],
+      });
+    } catch (error) {
+      console.error(error);
+
+      res.status(500).json({
+        error:
+          "Could not remove team member.",
+      });
+    }
+  }
+);
+
 app.patch(
   "/api/members/:id/permissions",
   auth,
@@ -1676,6 +2460,366 @@ app.patch(
     }
   }
 );
+
+/*
+ * Owner views pending access requests.
+ */
+app.get(
+  "/api/access-requests",
+  auth,
+  owner,
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const requests =
+        await sql`
+          SELECT
+            ar.id,
+            ar.name,
+            ar.email,
+            ar.requested_role AS "requestedRole",
+            ar.status,
+            ar.approved_role AS "approvedRole",
+            ar.reviewed_at AS "reviewedAt",
+            ar.created_at AS "createdAt",
+            u.name AS "reviewedByName"
+          FROM access_requests ar
+          LEFT JOIN users u
+            ON u.id = ar.reviewed_by
+          WHERE ar.business_id =
+            ${req.user!.businessId}
+          ORDER BY
+            CASE
+              WHEN ar.status = 'pending'
+              THEN 0
+              ELSE 1
+            END,
+            ar.created_at DESC
+        `;
+
+      res.json({
+        requests,
+      });
+    } catch (error) {
+      console.error(error);
+
+      res.status(500).json({
+        error:
+          "Could not load access requests.",
+      });
+    }
+  }
+);
+
+
+/*
+ * Owner approves or rejects an access request.
+ *
+ * The owner can override the requested role:
+ * worker -> owner
+ * owner  -> worker
+ *
+ * Approval creates the normal invitation, so the requester
+ * still uses the existing invitation/password setup flow.
+ */
+app.patch(
+  "/api/access-requests/:id",
+  auth,
+  owner,
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const action =
+        String(
+          req.body.action || ""
+        )
+          .trim()
+          .toLowerCase();
+
+      if (
+        action !== "approve" &&
+        action !== "reject"
+      ) {
+        return res.status(400).json({
+          error:
+            "Action must be approve or reject.",
+        });
+      }
+
+      const requested =
+        await sql`
+          SELECT
+            id,
+            business_id,
+            name,
+            email,
+            requested_role,
+            status
+          FROM access_requests
+          WHERE id = ${req.params.id}
+            AND business_id =
+              ${req.user!.businessId}
+          LIMIT 1
+        `;
+
+      if (!requested.length) {
+        return res.status(404).json({
+          error:
+            "Access request not found.",
+        });
+      }
+
+      const request =
+        requested[0];
+
+      if (request.status !== "pending") {
+        return res.status(400).json({
+          error:
+            "This access request has already been reviewed.",
+        });
+      }
+
+      /*
+       * Rejection does not create an account or invitation.
+       */
+      if (action === "reject") {
+        await sql`
+          UPDATE access_requests
+          SET
+            status = 'rejected',
+            reviewed_by = ${req.user!.id},
+            reviewed_at = NOW()
+          WHERE id = ${request.id}
+        `;
+
+        await audit(
+          req.user!.businessId,
+          req.user!.id,
+          "access_request_rejected",
+          "access_request",
+          String(request.id),
+          {
+            name: request.name,
+            email: request.email,
+            requestedRole:
+              request.requested_role,
+          }
+        );
+
+        return res.json({
+          ok: true,
+          status: "rejected",
+        });
+      }
+
+      /*
+       * Owner chooses the final role.
+       * If omitted, use the role originally requested.
+       */
+      const approvedRole =
+        String(
+          req.body.approvedRole ||
+            request.requested_role
+        )
+          .trim()
+          .toLowerCase();
+
+      if (
+        approvedRole !== "owner" &&
+        approvedRole !== "worker"
+      ) {
+        return res.status(400).json({
+          error:
+            "Approved role must be Employee or Owner.",
+        });
+      }
+
+      /*
+       * Do not approve an email that has become
+       * registered while the request was pending.
+       */
+      const existing =
+        await sql`
+          SELECT id
+          FROM users
+          WHERE email = ${request.email}
+          LIMIT 1
+        `;
+
+      if (existing.length) {
+        return res.status(409).json({
+          error:
+            "That email is already registered.",
+        });
+      }
+
+      const permissions =
+        approvedRole === "owner"
+          ? [...ALL_PERMISSIONS]
+          : [
+              "dashboard",
+              "sales",
+              "inventory",
+            ];
+
+      /*
+       * Create a normal invitation.
+       * The requester will use the same email
+       * address to create their password.
+       */
+      const rawToken =
+        invitationToken();
+
+      const hash =
+        invitationHash(rawToken);
+
+      const expires =
+        new Date(
+          Date.now() +
+            48 * 60 * 60 * 1000
+        );
+
+      const invitation =
+        await sql`
+          INSERT INTO invitations
+          (
+            email,
+            name,
+            role,
+            business_id,
+            permissions,
+            token_hash,
+            expires_at,
+            used_at
+          )
+          VALUES
+          (
+            ${request.email},
+            ${request.name},
+            ${approvedRole},
+            ${request.business_id},
+            ${JSON.stringify(
+              permissions
+            )}::jsonb,
+            ${hash},
+            ${expires},
+            NULL
+          )
+          ON CONFLICT(email)
+          DO UPDATE SET
+            name = EXCLUDED.name,
+            role = EXCLUDED.role,
+            business_id =
+              EXCLUDED.business_id,
+            permissions =
+              EXCLUDED.permissions,
+            token_hash =
+              EXCLUDED.token_hash,
+            expires_at =
+              EXCLUDED.expires_at,
+            used_at = NULL
+          RETURNING id
+        `;
+
+      const invitationUrl =
+        `${appUrl()}/?inviteToken=${encodeURIComponent(
+          rawToken
+        )}`;
+
+      /*
+       * Mark the request approved first.
+       *
+       * The invitation is already stored in the database, so an
+       * email-provider failure must not undo the owner's decision.
+       */
+      await sql`
+        UPDATE access_requests
+        SET
+          status = 'approved',
+          approved_role = ${approvedRole},
+          reviewed_by = ${req.user!.id},
+          reviewed_at = NOW()
+        WHERE id = ${request.id}
+      `;
+
+      await audit(
+        req.user!.businessId,
+        req.user!.id,
+        "access_request_approved",
+        "access_request",
+        String(request.id),
+        {
+          name: request.name,
+          email: request.email,
+          requestedRole:
+            request.requested_role,
+          approvedRole,
+          invitationId:
+            invitation[0]?.id,
+        }
+      );
+
+      /*
+       * Email delivery is attempted after approval.
+       * If Resend rejects the message, the invitation remains
+       * valid and the owner still gets a successful approval.
+       */
+      let emailSent = true;
+      let emailError = "";
+
+      try {
+        await sendInvitationEmail({
+          email: request.email,
+          name: request.name,
+          role: approvedRole,
+          invitationUrl,
+          expiresAt: expires,
+        });
+      } catch (mailError: any) {
+        emailSent = false;
+        emailError =
+          mailError?.message ||
+          "Invitation email could not be sent.";
+
+        console.error(
+          "Access-request invitation email failed:",
+          mailError
+        );
+      }
+
+      res.json({
+        ok: true,
+        status: "approved",
+        approvedRole,
+        emailSent,
+        message:
+          `${approvedRole === "owner"
+            ? "Owner"
+            : "Employee"} access approved${
+              emailSent
+                ? " and invitation sent."
+                : ". The invitation was created, but the email could not be sent."
+            }`,
+        ...(emailSent
+          ? {}
+          : {
+              emailError,
+              invitationUrl,
+            }),
+      });
+    } catch (error) {
+      console.error(error);
+
+      res.status(500).json({
+        error:
+          "Could not process access request.",
+      });
+    }
+  }
+);
+
 
 app.get(
   "/api/members",
@@ -1756,6 +2900,582 @@ app.get(
         error:
           "Could not load audit history.",
       });
+    }
+  }
+);
+
+
+/*
+ * Agency banking: provider configuration
+ */
+const BANKING_PROVIDERS = [
+  { name: "Equity Bank", code: "EQUITY" },
+  { name: "KCB", code: "KCB" },
+  { name: "Co-operative Bank", code: "COOP" },
+  { name: "M-Pesa", code: "MPESA" },
+  { name: "Airtel Money", code: "AIRTEL" },
+];
+
+app.get(
+  "/api/banking/providers",
+  auth,
+  requirePermission("banking"),
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      for (const provider of BANKING_PROVIDERS) {
+        await sql`
+          INSERT INTO banking_providers
+            (business_id, name, code, agent_number)
+          VALUES
+            (${req.user!.businessId}, ${provider.name},
+             ${provider.code}, NULL)
+          ON CONFLICT (business_id, code) DO NOTHING
+        `;
+      }
+
+      const providers = await sql`
+        SELECT
+          id,
+          name,
+          code,
+          agent_number AS "agentNumber",
+          is_active AS "isActive"
+        FROM banking_providers
+        WHERE business_id = ${req.user!.businessId}
+        ORDER BY name
+      `;
+
+      res.json({ providers });
+    } catch (error) {
+      console.error("Banking providers:", error);
+      res.status(500).json({ error: "Could not load banking providers." });
+    }
+  }
+);
+
+app.patch(
+  "/api/banking/providers/:id",
+  auth,
+  requirePermission("banking"),
+  owner,
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const agentNumber =
+        req.body.agentNumber === null ||
+        req.body.agentNumber === ""
+          ? null
+          : typeof req.body.agentNumber === "string"
+            ? req.body.agentNumber.trim()
+            : undefined;
+
+      if (
+        agentNumber === undefined ||
+        (agentNumber !== null && agentNumber.length > 50)
+      ) {
+        return res.status(400).json({
+          error: "Enter a valid agent number or leave it blank.",
+        });
+      }
+
+      if (typeof req.body.isActive !== "boolean") {
+        return res.status(400).json({
+          error: "Provider active status must be true or false.",
+        });
+      }
+
+      const updated = await sql`
+        UPDATE banking_providers
+        SET
+          agent_number = ${agentNumber},
+          is_active = ${req.body.isActive},
+          updated_at = NOW()
+        WHERE id = ${req.params.id}
+          AND business_id = ${req.user!.businessId}
+        RETURNING id, name, code,
+          agent_number AS "agentNumber",
+          is_active AS "isActive"
+      `;
+
+      if (!updated.length) {
+        return res.status(404).json({ error: "Provider not found." });
+      }
+
+      await audit(
+        req.user!.businessId,
+        req.user!.id,
+        "update",
+        "banking_provider",
+        String(req.params.id),
+        { agentNumber, isActive: req.body.isActive }
+      );
+
+      res.json({ provider: updated[0] });
+    } catch (error) {
+      console.error("Update banking provider:", error);
+      res.status(500).json({ error: "Could not update provider settings." });
+    }
+  }
+);
+
+
+/*
+ * Agency banking: transaction capture
+ */
+app.get(
+  "/api/banking/transactions",
+  auth,
+  requirePermission("banking"),
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const date =
+        typeof req.query.date === "string" ? req.query.date : null;
+
+      const transactions = await sql`
+        SELECT
+          t.id,
+          t.transaction_id AS "transactionId",
+          t.transaction_type AS type,
+          t.customer_name AS "customerName",
+          t.customer_phone AS "customerPhone",
+          t.amount::float8 AS amount,
+          t.commission::float8 AS commission,
+          t.status,
+          t.notes,
+          t.created_at AS "createdAt",
+          p.name AS "providerName",
+          p.code AS "providerCode"
+        FROM banking_transactions t
+        JOIN banking_providers p ON p.id = t.provider_id
+        WHERE t.business_id = ${req.user!.businessId}
+          AND (${date}::date IS NULL OR t.created_at::date = ${date}::date)
+        ORDER BY t.created_at DESC
+        LIMIT 500
+      `;
+
+      res.json({ transactions });
+    } catch (error) {
+      console.error("Banking transactions:", error);
+      res.status(500).json({ error: "Could not load banking transactions." });
+    }
+  }
+);
+
+app.post(
+  "/api/banking/transactions",
+  auth,
+  requirePermission("banking"),
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const {
+        providerId,
+        transactionId,
+        type,
+        customerName,
+        customerPhone,
+        notes,
+      } = req.body;
+
+      const amount = n(req.body.amount);
+      const commission = n(req.body.commission ?? 0);
+      const status = req.body.status ?? "completed";
+
+      if (
+        typeof providerId !== "string" ||
+        typeof transactionId !== "string" ||
+        !transactionId.trim() ||
+        transactionId.trim().length > 120 ||
+        !["deposit", "withdrawal"].includes(type) ||
+        !Number.isFinite(amount) ||
+        amount <= 0 ||
+        !Number.isFinite(commission) ||
+        commission < 0 ||
+        commission > amount ||
+        !["pending", "completed", "failed", "reversed"].includes(status)
+      ) {
+        return res.status(400).json({
+          error: "Check the provider, transaction ID, type, amount, commission and status.",
+        });
+      }
+
+      if (
+        (customerName != null &&
+          (typeof customerName !== "string" || customerName.length > 150)) ||
+        (customerPhone != null &&
+          (typeof customerPhone !== "string" || customerPhone.length > 40)) ||
+        (notes != null &&
+          (typeof notes !== "string" || notes.length > 1000))
+      ) {
+        return res.status(400).json({ error: "Customer details or notes are invalid." });
+      }
+
+      const provider = await sql`
+        SELECT id, name
+        FROM banking_providers
+        WHERE id = ${providerId}
+          AND business_id = ${req.user!.businessId}
+          AND is_active = true
+        LIMIT 1
+      `;
+
+      if (!provider.length) {
+        return res.status(400).json({
+          error: "Select an active banking provider.",
+        });
+      }
+
+      const inserted = await sql`
+        INSERT INTO banking_transactions (
+          business_id,
+          provider_id,
+          transaction_id,
+          transaction_type,
+          customer_name,
+          customer_phone,
+          amount,
+          commission,
+          status,
+          notes,
+          created_by
+        )
+        VALUES (
+          ${req.user!.businessId},
+          ${providerId},
+          ${transactionId.trim()},
+          ${type},
+          ${customerName?.trim() || null},
+          ${customerPhone?.trim() || null},
+          ${amount},
+          ${commission},
+          ${status},
+          ${notes?.trim() || null},
+          ${req.user!.id}
+        )
+        RETURNING id
+      `;
+
+      await audit(
+        req.user!.businessId,
+        req.user!.id,
+        "create",
+        "banking_transaction",
+        String(inserted[0].id),
+        {
+          provider: provider[0].name,
+          transactionId: transactionId.trim(),
+          type,
+          amount,
+          commission,
+          status,
+        }
+      );
+
+      res.status(201).json({
+        ok: true,
+        id: inserted[0].id,
+        message: "Banking transaction recorded.",
+      });
+    } catch (error: any) {
+      if (error?.code === "23505") {
+        return res.status(409).json({
+          error: "This transaction ID has already been recorded for this provider.",
+        });
+      }
+
+      console.error("Create banking transaction:", error);
+      res.status(500).json({ error: "Could not record banking transaction." });
+    }
+  }
+);
+
+
+/*
+ * Agency banking: float ledger and daily reconciliation
+ */
+app.get(
+  "/api/banking/float",
+  auth,
+  requirePermission("banking"),
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const providers = await sql`
+        SELECT
+          p.id AS "providerId",
+          p.name AS "providerName",
+          COALESCE(
+            SUM(
+              CASE
+                WHEN f.direction = 'in' THEN f.amount
+                ELSE -f.amount
+              END
+            ), 0
+          )::float8 AS balance
+        FROM banking_providers p
+        LEFT JOIN banking_float_entries f
+          ON f.provider_id = p.id
+          AND f.business_id = p.business_id
+        WHERE p.business_id = ${req.user!.businessId}
+        GROUP BY p.id, p.name
+        ORDER BY p.name
+      `;
+
+      const entries = await sql`
+        SELECT
+          f.id,
+          f.provider_id AS "providerId",
+          p.name AS "providerName",
+          f.entry_type AS "entryType",
+          f.direction,
+          f.amount::float8 AS amount,
+          f.reference,
+          f.notes,
+          f.created_at AS "createdAt"
+        FROM banking_float_entries f
+        JOIN banking_providers p ON p.id = f.provider_id
+        WHERE f.business_id = ${req.user!.businessId}
+        ORDER BY f.created_at DESC
+        LIMIT 200
+      `;
+
+      res.json({ providers, entries });
+    } catch (error) {
+      console.error("Banking float:", error);
+      res.status(500).json({ error: "Could not load float records." });
+    }
+  }
+);
+
+app.post(
+  "/api/banking/float",
+  auth,
+  requirePermission("banking"),
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const { providerId, entryType, direction, reference, notes } = req.body;
+      const amount = n(req.body.amount);
+
+      if (
+        typeof providerId !== "string" ||
+        !["opening", "deposit", "withdrawal", "adjustment"].includes(entryType) ||
+        !["in", "out"].includes(direction) ||
+        !Number.isFinite(amount) ||
+        amount <= 0 ||
+        (reference != null &&
+          (typeof reference !== "string" || reference.length > 120)) ||
+        (notes != null &&
+          (typeof notes !== "string" || notes.length > 1000))
+      ) {
+        return res.status(400).json({ error: "Check the float entry details and amount." });
+      }
+
+      if (entryType === "opening" && direction !== "in") {
+        return res.status(400).json({ error: "Opening float must be a money-in entry." });
+      }
+
+      const provider = await sql`
+        SELECT id, name
+        FROM banking_providers
+        WHERE id = ${providerId}
+          AND business_id = ${req.user!.businessId}
+        LIMIT 1
+      `;
+
+      if (!provider.length) {
+        return res.status(404).json({ error: "Provider not found." });
+      }
+
+      const inserted = await sql`
+        INSERT INTO banking_float_entries (
+          business_id, provider_id, entry_type, direction,
+          amount, reference, notes, created_by
+        )
+        VALUES (
+          ${req.user!.businessId}, ${providerId}, ${entryType},
+          ${direction}, ${amount}, ${reference?.trim() || null},
+          ${notes?.trim() || null}, ${req.user!.id}
+        )
+        RETURNING id
+      `;
+
+      await audit(
+        req.user!.businessId,
+        req.user!.id,
+        "create",
+        "banking_float_entry",
+        String(inserted[0].id),
+        { provider: provider[0].name, entryType, direction, amount }
+      );
+
+      res.status(201).json({ ok: true, id: inserted[0].id });
+    } catch (error) {
+      console.error("Create float entry:", error);
+      res.status(500).json({ error: "Could not record float movement." });
+    }
+  }
+);
+
+app.get(
+  "/api/banking/summary",
+  auth,
+  requirePermission("banking"),
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const date =
+        typeof req.query.date === "string" ? req.query.date : null;
+
+      const totals = await sql`
+        SELECT
+          COALESCE(SUM(amount) FILTER (
+            WHERE transaction_type = 'deposit' AND status = 'completed'
+          ), 0)::float8 AS deposits,
+          COALESCE(SUM(amount) FILTER (
+            WHERE transaction_type = 'withdrawal' AND status = 'completed'
+          ), 0)::float8 AS withdrawals,
+          COALESCE(SUM(commission) FILTER (
+            WHERE status = 'completed'
+          ), 0)::float8 AS commission,
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS "pendingCount",
+          COUNT(*)::int AS "transactionCount"
+        FROM banking_transactions
+        WHERE business_id = ${req.user!.businessId}
+          AND (${date}::date IS NULL OR created_at::date = ${date}::date)
+      `;
+
+      const closings = await sql`
+        SELECT
+          closing_date AS date,
+          total_deposits::float8 AS deposits,
+          total_withdrawals::float8 AS withdrawals,
+          total_commission::float8 AS commission,
+          expected_cash::float8 AS "expectedFloat",
+          actual_cash::float8 AS "actualFloat",
+          difference::float8 AS difference,
+          closed_at AS "closedAt"
+        FROM banking_daily_closings
+        WHERE business_id = ${req.user!.businessId}
+          AND (${date}::date IS NULL OR closing_date = ${date}::date)
+        ORDER BY closing_date DESC
+        LIMIT 30
+      `;
+
+      res.json({ summary: totals[0], closings });
+    } catch (error) {
+      console.error("Banking summary:", error);
+      res.status(500).json({ error: "Could not load banking summary." });
+    }
+  }
+);
+
+app.post(
+  "/api/banking/close",
+  auth,
+  requirePermission("banking"),
+  owner,
+  async (req: R, res) => {
+    try {
+      await schema();
+
+      const date = req.body.date;
+      const actualFloat = n(req.body.actualFloat);
+      const notes = req.body.notes;
+
+      if (
+        typeof date !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+        !Number.isFinite(actualFloat) ||
+        actualFloat < 0 ||
+        (notes != null &&
+          (typeof notes !== "string" || notes.length > 1000))
+      ) {
+        return res.status(400).json({ error: "Enter a valid closing date and actual float." });
+      }
+
+      const totals = await sql`
+        SELECT
+          COALESCE(SUM(amount) FILTER (
+            WHERE transaction_type = 'deposit' AND status = 'completed'
+          ), 0)::numeric AS deposits,
+          COALESCE(SUM(amount) FILTER (
+            WHERE transaction_type = 'withdrawal' AND status = 'completed'
+          ), 0)::numeric AS withdrawals,
+          COALESCE(SUM(commission) FILTER (
+            WHERE status = 'completed'
+          ), 0)::numeric AS commission
+        FROM banking_transactions
+        WHERE business_id = ${req.user!.businessId}
+          AND created_at::date = ${date}::date
+      `;
+
+      const float = await sql`
+        SELECT
+          COALESCE(SUM(
+            CASE WHEN direction = 'in' THEN amount ELSE -amount END
+          ), 0)::numeric AS balance
+        FROM banking_float_entries
+        WHERE business_id = ${req.user!.businessId}
+          AND created_at::date <= ${date}::date
+      `;
+
+      const expectedFloat = Number(float[0].balance);
+      const difference = actualFloat - expectedFloat;
+
+      const closing = await sql`
+        INSERT INTO banking_daily_closings (
+          business_id, closing_date, total_deposits,
+          total_withdrawals, total_commission,
+          expected_cash, actual_cash, difference,
+          notes, closed_by, closed_at
+        )
+        VALUES (
+          ${req.user!.businessId}, ${date}::date,
+          ${totals[0].deposits}, ${totals[0].withdrawals},
+          ${totals[0].commission}, ${expectedFloat},
+          ${actualFloat}, ${difference}, ${notes?.trim() || null},
+          ${req.user!.id}, NOW()
+        )
+        ON CONFLICT (business_id, closing_date)
+        DO UPDATE SET
+          total_deposits = EXCLUDED.total_deposits,
+          total_withdrawals = EXCLUDED.total_withdrawals,
+          total_commission = EXCLUDED.total_commission,
+          expected_cash = EXCLUDED.expected_cash,
+          actual_cash = EXCLUDED.actual_cash,
+          difference = EXCLUDED.difference,
+          notes = EXCLUDED.notes,
+          closed_by = EXCLUDED.closed_by,
+          closed_at = NOW()
+        RETURNING id, closing_date AS date,
+          expected_cash::float8 AS "expectedFloat",
+          actual_cash::float8 AS "actualFloat",
+          difference::float8 AS difference
+      `;
+
+      await audit(
+        req.user!.businessId,
+        req.user!.id,
+        "close",
+        "banking_daily_closing",
+        String(closing[0].id),
+        { date, expectedFloat, actualFloat, difference }
+      );
+
+      res.json({ ok: true, closing: closing[0] });
+    } catch (error) {
+      console.error("Banking daily closing:", error);
+      res.status(500).json({ error: "Could not complete daily reconciliation." });
     }
   }
 );

@@ -457,26 +457,47 @@ function Auth({onDone}:{onDone:()=>void}){
             />
           </label>
 
-          <label>
-            Requested role
-            <select
-              value={requestRole}
-              onChange={
-                e=>setRequestRole(
-                  e.target.value as
-                    "worker"|"owner"
-                )
-              }
-            >
-              <option value="worker">
-                Employee
-              </option>
+          <div className="role-picker-field">
+            <span className="role-picker-label">
+              Requested role
+            </span>
 
-              <option value="owner">
-                Owner
-              </option>
-            </select>
-          </label>
+            <div className="role-picker">
+              <button
+                type="button"
+                className={
+                  requestRole==="worker"
+                    ? "role-option selected"
+                    : "role-option"
+                }
+                onClick={()=>setRequestRole("worker")}
+              >
+                <span className="role-option-title">
+                  Employee
+                </span>
+                <span className="role-option-description">
+                  Access as a business employee
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className={
+                  requestRole==="owner"
+                    ? "role-option selected"
+                    : "role-option"
+                }
+                onClick={()=>setRequestRole("owner")}
+              >
+                <span className="role-option-title">
+                  Owner
+                </span>
+                <span className="role-option-description">
+                  Full business owner access
+                </span>
+              </button>
+            </div>
+          </div>
 
           <button className="primary">
             Submit access request

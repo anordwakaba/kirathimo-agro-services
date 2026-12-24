@@ -91,3 +91,5 @@ function App(){
 }
 function Stat({icon:Icon,label,value,note,warning}){return <div className="stat-card"><div className="stat-top"><span>{label}</span><span className="stat-icon"><Icon size={19}/></span></div><strong>{value}</strong><small className={warning?"warning-text":"muted"}>{note}</small></div>}
 function DataTable({headers,rows}){return <div className="panel table-wrap"><table><thead><tr>{headers.map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{rows.map((r,i)=><tr key={i}>{r.map((c,j)=><td key={j}>{c}</td>)}</tr>)}{!rows.length&&<tr><td colSpan={headers.length} className="empty">No records to display yet.</td></tr>}</tbody></table></div>}
+
+export default App;
